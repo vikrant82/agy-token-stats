@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta, timezone
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -61,11 +62,17 @@ _write_subagent_descriptor = write_subagent_descriptor
 
 
 class TempBrainTestCase(unittest.TestCase):
-    """Base test case providing a clean temporary directory per test."""
+    """Base test case providing a clean hermetic temporary directory per test."""
 
     def setUp(self) -> None:
+        self._prev_no_cache = os.environ.get("AGY_TOKEN_STATS_NO_CACHE")
+        os.environ["AGY_TOKEN_STATS_NO_CACHE"] = "1"
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp_path = Path(self._tmp.name)
 
     def tearDown(self) -> None:
+        if self._prev_no_cache is None:
+            os.environ.pop("AGY_TOKEN_STATS_NO_CACHE", None)
+        else:
+            os.environ["AGY_TOKEN_STATS_NO_CACHE"] = self._prev_no_cache
         self._tmp.cleanup()

@@ -74,6 +74,19 @@ class PricingAndFormattingTests(TempBrainTestCase):
         assert p25 is not None
         self.assertEqual((p25.input_per_1m, p25.cache_read_per_1m, p25.output_per_1m), (1.25, 0.125, 10.00))
 
+        # Gemini 2.0 Flash & Flash-Lite must not strip `.0` while 3.0/4.0 normalize cleanly
+        g20 = stats.resolve_model_pricing("gemini-2.0-flash", at_utc=nov_ts)
+        assert g20 is not None
+        self.assertEqual((g20.input_per_1m, g20.cache_read_per_1m, g20.output_per_1m), (0.10, 0.025, 0.40))
+
+        g20_lite = stats.resolve_model_pricing("models/gemini-2.0-flash-lite-preview", at_utc=nov_ts)
+        assert g20_lite is not None
+        self.assertEqual((g20_lite.input_per_1m, g20_lite.cache_read_per_1m, g20_lite.output_per_1m), (0.075, 0.0075, 0.30))
+
+        g30 = stats.resolve_model_pricing("gemini-3.0-pro", at_utc=nov_ts)
+        assert g30 is not None
+        self.assertEqual((g30.input_per_1m, g30.cache_read_per_1m, g30.output_per_1m), (2.00, 0.20, 12.00))
+
         # Non-Gemini / Unknown return None
         for unpriced in ("Unknown", "", "Claude Opus 4.6 (Thinking)", "GPT-5"):
             self.assertIsNone(stats.resolve_model_pricing(unpriced, at_utc=nov_ts))

@@ -33,28 +33,58 @@ def parse_iso_timestamp(raw: Any, local_tz: tzinfo) -> tuple[datetime, datetime]
     interpreted in `local_tz`). Returns `None` if `raw` is not a valid ISO
     timestamp string.
     """
-    if not isinstance(raw, str):
+    if not isinstance(raw, str) or not raw:
         return None
     cleaned = raw.strip()
     if not cleaned:
         return None
-    if cleaned.endswith(("Z", "z")):
+    last_ch = cleaned[-1]
+    if last_ch == "Z" or last_ch == "z":
         cleaned = cleaned[:-1] + "+00:00"
-    cleaned = ISO_FRACTION_RE.sub(
-        lambda m: f"{m.group(1)}.{m.group(2)[:6].ljust(6, '0')}",
-        cleaned,
-        count=1,
-    )
-    try:
-        dt = datetime.fromisoformat(cleaned)
-    except ValueError:
-        return None
+
+    if "." not in cleaned:
+        try:
+            dt = datetime.fromisoformat(cleaned)
+        except ValueError:
+            return None
+    else:
+        dot = cleaned.rfind(".")
+        # Fast-path variable fractional seconds (e.g. Go RFC3339Nano `.123456789+00:00`)
+        # without regex overhead on Python 3.9+.
+        normalized = cleaned
+        if dot >= 18:
+            n = len(cleaned)
+            if n > dot + 7 and cleaned[-3] == ":" and cleaned[-6] in ("+", "-"):
+                frac = cleaned[dot + 1 : -6]
+                if len(frac) != 6 and frac.isdigit():
+                    normalized = (
+                        cleaned[: dot + 1]
+                        + frac[:6].ljust(6, "0")
+                        + cleaned[-6:]
+                    )
+            else:
+                frac = cleaned[dot + 1 :]
+                if frac and len(frac) != 6 and frac.isdigit():
+                    normalized = cleaned[: dot + 1] + frac[:6].ljust(6, "0")
+        try:
+            dt = datetime.fromisoformat(normalized)
+        except ValueError:
+            fallback = ISO_FRACTION_RE.sub(
+                lambda m: f"{m.group(1)}.{m.group(2)[:6].ljust(6, '0')}",
+                cleaned,
+                count=1,
+            )
+            try:
+                dt = datetime.fromisoformat(fallback)
+            except ValueError:
+                return None
+
     if dt.tzinfo is None:
         dt_local = dt.replace(tzinfo=local_tz)
         dt_utc = dt_local.astimezone(timezone.utc)
     else:
-        dt_utc = dt.astimezone(timezone.utc)
-        dt_local = dt.astimezone(local_tz)
+        dt_utc = dt if dt.tzinfo is timezone.utc else dt.astimezone(timezone.utc)
+        dt_local = dt if dt.tzinfo is local_tz else dt.astimezone(local_tz)
     return dt_utc, dt_local
 
 

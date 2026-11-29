@@ -16,13 +16,19 @@ Invariants & Error Behavior:
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import tzinfo
+from datetime import datetime, tzinfo
 import json
+import os
 from pathlib import Path
+import pickle
+import stat
+import tempfile
+from typing import Any
 
-from agy_token_stats.models import SessionRecord, SubagentLink
+from agy_token_stats.models import SessionRecord, StepRecord, SubagentLink
 from agy_token_stats.parser import (
     _clean_prompt_preview,
+    _parse_transcript_raw,
     _safe_is_file,
     parse_transcript_file,
 )
@@ -33,6 +39,365 @@ DEFAULT_IDE_BRAIN_DIR = Path.home() / ".gemini/antigravity/brain"
 DEFAULT_CLI_HISTORY_PATH = Path.home() / ".gemini/antigravity-cli/history.jsonl"
 
 SKIPPED_BRAIN_DIRS = frozenset({"tempmediaStorage", ".DS_Store"})
+
+_TRANSCRIPT_CACHE_VERSION = 2
+_MAX_CACHE_ENTRIES = 2500
+_MEM_CACHE_PATH: Path | None = None
+_MEM_CACHE_ENTRIES: dict[str, tuple[Any, ...]] = {}
+_MEM_SUBAGENT_ENTRIES: dict[
+    str, tuple[tuple[tuple[str, int, int], ...], list[SubagentLink]]
+] = {}
+_MEM_HISTORY_ENTRIES: dict[str, tuple[tuple[int, int], dict[str, dict[str, str]]]] = {}
+_MEM_STEP0_FB_ENTRIES: dict[str, tuple[int, int, str, str | None]] = {}
+
+
+def default_transcript_cache_path() -> Path:
+    """Return the XDG cache path for parsed transcripts (`~/.cache/agy-token-stats/transcripts_v1.pkl`)."""
+    configured = os.environ.get("XDG_CACHE_HOME")
+    base = Path(configured).expanduser() if configured else Path.home() / ".cache"
+    if not base.is_absolute():
+        base = Path.home() / ".cache"
+    return base / "agy-token-stats" / "transcripts_v1.pkl"
+
+
+def _is_transcript_cache_disabled() -> bool:
+    """Return True if `AGY_TOKEN_STATS_NO_CACHE` disables the persistent parse cache."""
+    val = os.environ.get("AGY_TOKEN_STATS_NO_CACHE", "").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
+def _prune_bounded_cache(
+    mapping: dict[str, Any], max_entries: int = _MAX_CACHE_ENTRIES
+) -> dict[str, Any]:
+    """Prune missing paths and bound `mapping` in-place to at most `max_entries` items."""
+    if len(mapping) <= max_entries:
+        return dict(mapping)
+    kept = {k: v for k, v in mapping.items() if isinstance(k, str) and os.path.exists(k)}
+    if len(kept) > max_entries:
+        kept = dict(list(kept.items())[-max_entries:])
+    mapping.clear()
+    mapping.update(kept)
+    return dict(kept)
+
+
+def _compute_subagents_dir_sig(
+    sub_dir_str: str,
+) -> tuple[tuple[str, int, int], ...] | None:
+    """Return sorted `(name, st_mtime_ns, st_size)` for `.json` descriptors in `sub_dir_str`."""
+    try:
+        with os.scandir(sub_dir_str) as it:
+            items: list[tuple[str, int, int]] = []
+            for de in it:
+                if not de.name.lower().endswith(".json"):
+                    continue
+                try:
+                    st = de.stat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    items.append((de.name, st.st_mtime_ns, st.st_size))
+    except OSError:
+        return None
+    items.sort(key=lambda item: item[0])
+    return tuple(items)
+
+
+def _get_transcript_cache_bundle(
+    cache_path: Path,
+) -> tuple[
+    dict[str, tuple[Any, ...]],
+    dict[str, tuple[tuple[tuple[str, int, int], ...], list[SubagentLink]]],
+    dict[str, tuple[tuple[int, int], dict[str, dict[str, str]]]],
+    dict[str, tuple[int, int, str, str | None]],
+]:
+    """Load and memoize persistent `(transcripts, subagents, history, step0_fb)` caches."""
+    global _MEM_CACHE_PATH, _MEM_CACHE_ENTRIES, _MEM_SUBAGENT_ENTRIES, _MEM_HISTORY_ENTRIES, _MEM_STEP0_FB_ENTRIES
+    if _MEM_CACHE_PATH == cache_path:
+        return (
+            _MEM_CACHE_ENTRIES,
+            _MEM_SUBAGENT_ENTRIES,
+            _MEM_HISTORY_ENTRIES,
+            _MEM_STEP0_FB_ENTRIES,
+        )
+
+    loaded_entries: dict[str, tuple[Any, ...]] = {}
+    loaded_subs: dict[
+        str, tuple[tuple[tuple[str, int, int], ...], list[SubagentLink]]
+    ] = {}
+    loaded_hist: dict[str, tuple[tuple[int, int], dict[str, dict[str, str]]]] = {}
+    loaded_step0: dict[str, tuple[int, int, str, str | None]] = {}
+    try:
+        if cache_path.is_file():
+            with cache_path.open("rb") as fh:
+                fst = os.fstat(fh.fileno())
+                is_safe_file = stat.S_ISREG(fst.st_mode)
+                if is_safe_file and hasattr(os, "getuid"):
+                    if fst.st_uid != os.getuid() or (fst.st_mode & 0o022) != 0:
+                        is_safe_file = False
+                if is_safe_file:
+                    payload = pickle.load(fh)
+                    if (
+                        isinstance(payload, dict)
+                        and payload.get("version") == _TRANSCRIPT_CACHE_VERSION
+                    ):
+                        if isinstance(payload.get("entries"), dict):
+                            loaded_entries = payload["entries"]
+                        if isinstance(payload.get("subagents"), dict):
+                            loaded_subs = payload["subagents"]
+                        if isinstance(payload.get("history"), dict):
+                            loaded_hist = payload["history"]
+                        if isinstance(payload.get("step0_fb"), dict):
+                            loaded_step0 = payload["step0_fb"]
+    except Exception:
+        loaded_entries = {}
+        loaded_subs = {}
+        loaded_hist = {}
+        loaded_step0 = {}
+
+    _MEM_CACHE_PATH = cache_path
+    _MEM_CACHE_ENTRIES = loaded_entries
+    _MEM_SUBAGENT_ENTRIES = loaded_subs
+    _MEM_HISTORY_ENTRIES = loaded_hist
+    _MEM_STEP0_FB_ENTRIES = loaded_step0
+    return (
+        _MEM_CACHE_ENTRIES,
+        _MEM_SUBAGENT_ENTRIES,
+        _MEM_HISTORY_ENTRIES,
+        _MEM_STEP0_FB_ENTRIES,
+    )
+
+
+def _get_transcript_cache_entries(cache_path: Path) -> dict[str, tuple[Any, ...]]:
+    """Load and memoize the persistent transcript cache dictionary."""
+    return _get_transcript_cache_bundle(cache_path)[0]
+
+
+def _save_transcript_cache_entries(
+    cache_path: Path, entries: dict[str, tuple[Any, ...]]
+) -> None:
+    """Atomically persist cached transcripts, subagent descriptors, step-0 links, and CLI history."""
+    persist_map = _prune_bounded_cache(entries)
+    persist_subs = _prune_bounded_cache(_MEM_SUBAGENT_ENTRIES)
+    persist_hist = _prune_bounded_cache(_MEM_HISTORY_ENTRIES)
+    persist_step0 = _prune_bounded_cache(_MEM_STEP0_FB_ENTRIES)
+
+    tmp_name: str | None = None
+    try:
+        cache_dir = cache_path.parent
+        cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(cache_dir, 0o700)
+        except OSError:
+            pass
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=cache_dir,
+            prefix=".transcripts_v1.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_fh:
+            tmp_name = tmp_fh.name
+            pickle.dump(
+                {
+                    "version": _TRANSCRIPT_CACHE_VERSION,
+                    "entries": persist_map,
+                    "subagents": persist_subs,
+                    "history": persist_hist,
+                    "step0_fb": persist_step0,
+                },
+                tmp_fh,
+                protocol=pickle.HIGHEST_PROTOCOL,
+            )
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, cache_path)
+        tmp_name = None
+    except OSError:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _reconstruct_cached_record(
+    entry: tuple[Any, ...],
+    *,
+    conversation_id: str,
+    source_kind: str,
+    brain_dir: Path,
+    transcript_path: Path,
+    local_tz: tzinfo,
+) -> tuple[SessionRecord, str | None]:
+    """Instantiate a fresh `SessionRecord` from a cached tuple, converting `local_tz` if needed."""
+    cached_tz = entry[3]
+    step_tuples = entry[14]
+    if cached_tz == local_tz:
+        steps = [StepRecord(*t) for t in step_tuples]
+        started_local: datetime | None = entry[10]
+        last_local: datetime | None = entry[12]
+    else:
+        steps = [
+            StepRecord(
+                t[0],
+                t[1],
+                t[2],
+                t[3],
+                t[4],
+                t[4].astimezone(local_tz),
+                t[6],
+                t[7],
+                t[8],
+                t[9],
+                t[10],
+                t[11],
+                t[12],
+                t[13],
+            )
+            for t in step_tuples
+        ]
+        started_utc: datetime | None = entry[9]
+        last_utc: datetime | None = entry[11]
+        started_local = (
+            started_utc.astimezone(local_tz) if started_utc is not None else None
+        )
+        last_local = last_utc.astimezone(local_tz) if last_utc is not None else None
+
+    rec = SessionRecord(
+        conversation_id=conversation_id,
+        source_kind=source_kind,
+        brain_dir=brain_dir,
+        transcript_path=transcript_path,
+        steps=steps,
+        title=entry[5],
+        model=entry[6],
+        models_used=list(entry[7]),
+        spawn_model_overrides=dict(entry[8]),
+        started_at_local=started_local,
+        last_active_local=last_local,
+    )
+    return rec, entry[13]
+
+
+def _encode_cache_entry(
+    rec: SessionRecord,
+    *,
+    st_mtime_ns: int,
+    st_size: int,
+    local_tz: tzinfo,
+    saw_naive_ts: bool,
+    started_utc: datetime | None,
+    last_utc: datetime | None,
+    fb_parent: str | None,
+) -> tuple[Any, ...]:
+    """Pack an unmutated `SessionRecord` into a compact tuple for `transcripts_v1.pkl`."""
+    step_tuples = tuple(
+        (
+            s.step_index,
+            s.source,
+            s.step_type,
+            s.status,
+            s.created_at_utc,
+            s.created_at_local,
+            s.input_tokens,
+            s.cache_read_tokens,
+            s.output_tokens,
+            s.thinking_tokens,
+            s.has_thinking,
+            s.tool_calls_count,
+            s.is_estimated,
+            s.model,
+        )
+        for s in rec.steps
+    )
+    return (
+        st_mtime_ns,
+        st_size,
+        rec.conversation_id,
+        local_tz,
+        saw_naive_ts,
+        rec.title,
+        rec.model,
+        tuple(rec.models_used),
+        dict(rec.spawn_model_overrides),
+        started_utc,
+        rec.started_at_local,
+        last_utc,
+        rec.last_active_local,
+        fb_parent,
+        step_tuples,
+    )
+
+
+def _load_or_parse_transcript(
+    transcript_path: Path,
+    *,
+    resolved_key: str,
+    sig: tuple[int, int],
+    conversation_id: str,
+    source_kind: str,
+    brain_dir: Path,
+    local_tz: tzinfo,
+    cache_entries: dict[str, tuple[Any, ...]] | None,
+) -> tuple[SessionRecord | None, str | None, bool]:
+    """Load a raw `SessionRecord` from `cache_entries` if valid, else parse and update `cache_entries`.
+
+    Returns `(record, fb_parent, wrote_new_persistent_entry)`.
+    """
+    st_mtime_ns, st_size = sig
+    if cache_entries is not None:
+        cached = cache_entries.get(resolved_key)
+        if cached is not None:
+            try:
+                if (
+                    cached[0] == st_mtime_ns
+                    and cached[1] == st_size
+                    and cached[2] == conversation_id
+                    and (cached[3] == local_tz or not cached[4])
+                ):
+                    rec, fb_parent = _reconstruct_cached_record(
+                        cached,
+                        conversation_id=conversation_id,
+                        source_kind=source_kind,
+                        brain_dir=brain_dir,
+                        transcript_path=transcript_path,
+                        local_tz=local_tz,
+                    )
+                    return rec, fb_parent, False
+            except (IndexError, TypeError, KeyError, ValueError, AttributeError):
+                cache_entries.pop(resolved_key, None)
+
+    rec, fb_parent, saw_naive_ts, started_utc, last_utc = _parse_transcript_raw(
+        transcript_path,
+        conversation_id=conversation_id,
+        source_kind=source_kind,
+        brain_dir=brain_dir,
+        local_tz=local_tz,
+    )
+    if rec is None:
+        return None, None, False
+
+    if cache_entries is not None:
+        if len(cache_entries) >= _MAX_CACHE_ENTRIES * 2:
+            _prune_bounded_cache(cache_entries)
+        cache_entries[resolved_key] = _encode_cache_entry(
+            rec,
+            st_mtime_ns=st_mtime_ns,
+            st_size=st_size,
+            local_tz=local_tz,
+            saw_naive_ts=saw_naive_ts,
+            started_utc=started_utc,
+            last_utc=last_utc,
+            fb_parent=fb_parent,
+        )
+        _MEM_STEP0_FB_ENTRIES[resolved_key] = (
+            st_mtime_ns,
+            st_size,
+            conversation_id,
+            fb_parent,
+        )
+        return rec, fb_parent, True
+
+    return rec, fb_parent, False
 
 
 def _safe_is_dir(path: Path) -> bool:
@@ -101,23 +466,31 @@ def load_cli_history_metadata(history_path: Path | None) -> dict[str, dict[str, 
 def _load_subagent_descriptors(session_dir: Path) -> list[SubagentLink]:
     """Read `<session_dir>/.system_generated/subagents/*.json` descriptors."""
     sub_dir = session_dir / ".system_generated/subagents"
-    if not _safe_is_dir(sub_dir):
-        return []
-    links: list[SubagentLink] = []
     try:
-        children = sorted(sub_dir.iterdir(), key=lambda p: p.name)
+        with os.scandir(sub_dir) as it:
+            children = sorted(
+                (
+                    entry
+                    for entry in it
+                    if entry.name.lower().endswith(".json")
+                ),
+                key=lambda e: e.name,
+            )
     except OSError:
         return []
-    for p in children:
-        if not _safe_is_file(p) or p.suffix.lower() != ".json":
-            continue
+    links: list[SubagentLink] = []
+    for entry in children:
         try:
-            data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            if not entry.is_file():
+                continue
+            with open(entry.path, "r", encoding="utf-8", errors="replace") as fh:
+                data = json.load(fh)
         except (OSError, json.JSONDecodeError):
             continue
         if not isinstance(data, dict):
             continue
-        cid = str(data.get("conversationId") or p.stem).strip().lower()
+        stem = entry.name[:-5]
+        cid = str(data.get("conversationId") or stem).strip().lower()
         if not cid:
             continue
         desc = data.get("subagentDescriptor")
@@ -128,7 +501,11 @@ def _load_subagent_descriptors(session_dir: Path) -> list[SubagentLink]:
         raw_model = str(desc.get("model") or data.get("model") or "").strip()
         link_model = raw_model if raw_model.lower() != "inherit" else ""
         spawn_idx_raw = data.get("spawnStepIndex")
-        spawn_idx = int(spawn_idx_raw) if isinstance(spawn_idx_raw, int) else None
+        spawn_idx = (
+            int(spawn_idx_raw)
+            if isinstance(spawn_idx_raw, int) and not isinstance(spawn_idx_raw, bool)
+            else None
+        )
         raw_uris = data.get("workspaceUris")
         uris: list[str] = []
         if isinstance(raw_uris, list):
@@ -200,7 +577,39 @@ def discover_sessions(
         Dictionary mapping lowercase `conversation_id` to `SessionRecord`.
     """
     tz = local_tz or get_default_local_tz()
-    history_meta = load_cli_history_metadata(history_path)
+    use_cache = not _is_transcript_cache_disabled()
+    cache_path = default_transcript_cache_path() if use_cache else None
+    if cache_path is not None:
+        cache_entries, sub_cache, hist_cache, _ = _get_transcript_cache_bundle(
+            cache_path
+        )
+    else:
+        cache_entries, sub_cache, hist_cache = None, None, None
+    cache_dirty = False
+
+    history_meta: dict[str, dict[str, str]] = {}
+    if history_path is not None:
+        try:
+            hst = history_path.stat()
+            if stat.S_ISREG(hst.st_mode):
+                hsig = (hst.st_mtime_ns, hst.st_size)
+                hkey = os.path.realpath(history_path)
+                hcached = hist_cache.get(hkey) if hist_cache is not None else None
+                used_hcache = False
+                if hcached is not None:
+                    try:
+                        if hcached[0] == hsig and isinstance(hcached[1], dict):
+                            history_meta = hcached[1]
+                            used_hcache = True
+                    except (IndexError, TypeError):
+                        pass
+                if not used_hcache:
+                    history_meta = load_cli_history_metadata(history_path)
+                    if hist_cache is not None:
+                        hist_cache[hkey] = (hsig, history_meta)
+                        cache_dirty = True
+        except OSError:
+            history_meta = {}
 
     sessions: dict[str, SessionRecord] = {}
     explicit_links: dict[str, list[SubagentLink]] = {}
@@ -216,31 +625,88 @@ def discover_sessions(
         if not _safe_is_dir(brain_dir):
             continue
 
+        resolved_brain = os.path.realpath(brain_dir)
         try:
-            entries = sorted(brain_dir.iterdir(), key=lambda p: p.name)
+            with os.scandir(brain_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
         except OSError:
             continue
 
-        for session_dir in entries:
-            if session_dir.name in SKIPPED_BRAIN_DIRS or not _safe_is_dir(session_dir):
+        for entry in entries:
+            if entry.name in SKIPPED_BRAIN_DIRS:
+                continue
+            try:
+                if not entry.is_dir():
+                    continue
+            except OSError:
                 continue
 
-            cid = session_dir.name.strip().lower()
+            cid = entry.name.strip().lower()
             if not cid:
                 continue
 
-            sub_links = _load_subagent_descriptors(session_dir)
-            if sub_links:
-                explicit_links.setdefault(cid, []).extend(sub_links)
+            is_sym = entry.is_symlink()
+            sub_dir_str = entry.path + "/.system_generated/subagents"
+            sub_sig = _compute_subagents_dir_sig(sub_dir_str)
+            if sub_sig is not None:
+                sub_key = (
+                    os.path.realpath(sub_dir_str)
+                    if is_sym
+                    else os.path.join(
+                        resolved_brain,
+                        entry.name,
+                        ".system_generated/subagents",
+                    )
+                )
+                sub_links: list[SubagentLink] | None = None
+                if sub_cache is not None:
+                    sub_cached = sub_cache.get(sub_key)
+                    if sub_cached is not None:
+                        try:
+                            if sub_cached[0] == sub_sig and isinstance(
+                                sub_cached[1], list
+                            ):
+                                sub_links = sub_cached[1]
+                        except (IndexError, TypeError):
+                            sub_links = None
+                if sub_links is None:
+                    sub_links = _load_subagent_descriptors(Path(entry.path))
+                    if sub_cache is not None:
+                        sub_cache[sub_key] = (sub_sig, sub_links)
+                        cache_dirty = True
+                if sub_links:
+                    explicit_links.setdefault(cid, []).extend(sub_links)
 
-            transcript_path = session_dir / ".system_generated/logs/transcript.jsonl"
-            rec, fb_parent = parse_transcript_file(
+            tp_str = entry.path + "/.system_generated/logs/transcript.jsonl"
+            try:
+                st = os.stat(tp_str)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+            except OSError:
+                continue
+
+            transcript_path = Path(tp_str)
+            if is_sym:
+                resolved_key = os.path.realpath(tp_str)
+            else:
+                resolved_key = os.path.join(
+                    resolved_brain,
+                    entry.name,
+                    ".system_generated/logs/transcript.jsonl",
+                )
+
+            rec, fb_parent, wrote_entry = _load_or_parse_transcript(
                 transcript_path,
+                resolved_key=resolved_key,
+                sig=(st.st_mtime_ns, st.st_size),
                 conversation_id=cid,
                 source_kind=source_kind,
                 brain_dir=brain_dir,
                 local_tz=tz,
+                cache_entries=cache_entries,
             )
+            if wrote_entry:
+                cache_dirty = True
             if rec is None:
                 continue
 
@@ -256,6 +722,9 @@ def discover_sessions(
                 sessions[cid] = rec
             if fb_parent:
                 fallback_parents[cid] = fb_parent
+
+    if cache_dirty and cache_path is not None and cache_entries is not None:
+        _save_transcript_cache_entries(cache_path, cache_entries)
 
     def _creates_cycle(child_id: str, candidate_parent_id: str) -> bool:
         curr: str | None = candidate_parent_id

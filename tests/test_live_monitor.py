@@ -10,14 +10,23 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from rich.console import Console
-
 from agy_token_stats.cli import main
-from agy_token_stats.live_monitor import LiveMonitor
 from agy_token_stats.live_turns import LiveTreeLoader
 from tests.helpers import IST, write_jsonl, write_subagent_descriptor
 
+try:
+    from rich.console import Console
 
+    from agy_token_stats.live_monitor import LiveMonitor
+except ImportError:  # pragma: no cover - optional `live` extra not installed
+    Console = None  # type: ignore[assignment,misc]
+    LiveMonitor = None  # type: ignore[assignment,misc]
+
+
+@unittest.skipUnless(
+    Console is not None and LiveMonitor is not None,
+    "rich optional dependency (`agy-token-stats[live]`) is not installed",
+)
 class LiveMonitorTests(unittest.TestCase):
     """Headless rendering and interaction tests for `LiveMonitor` and CLI `--live`."""
 

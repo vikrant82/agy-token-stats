@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 import re
 from typing import TYPE_CHECKING
 
@@ -28,6 +29,8 @@ if TYPE_CHECKING:
 _MODEL_PREFIX_RE = re.compile(r"^models/")
 _PAREN_QUALIFIER_RE = re.compile(r"\s*\([^)]*\)\s*")
 _NON_ALNUM_DOT_RE = re.compile(r"[^a-z0-9.]+")
+_MULTI_SPACE_RE = re.compile(r"\s+")
+_GEMINI_MAJOR_ZERO_RE = re.compile(r"\bgemini ([34])\.0\b")
 _TRAILING_VARIANT_RE = re.compile(
     r"(?:\s+(?:preview|latest|exp|experimental|high|medium|low|minimal|xhigh|thinking))+$"
 )
@@ -217,6 +220,7 @@ _STATIC_PRICING: tuple[tuple[str, ModelPricing], ...] = (
 )
 
 
+@lru_cache(maxsize=512)
 def normalize_model_name(model_name: str) -> str:
     """Normalize a display or API model name into lowercase space-delimited tokens."""
     text = (model_name or "").strip().lower()
@@ -225,10 +229,10 @@ def normalize_model_name(model_name: str) -> str:
     text = _MODEL_PREFIX_RE.sub("", text)
     text = _PAREN_QUALIFIER_RE.sub(" ", text)
     text = _NON_ALNUM_DOT_RE.sub(" ", text)
-    text = re.sub(r"\s+", " ", text).strip()
+    text = _MULTI_SPACE_RE.sub(" ", text).strip()
     text = _TRAILING_VARIANT_RE.sub("", text).strip()
     # Normalize "gemini 3.0 ..." -> "gemini 3 ..." and "gemini 4.0 ..." -> "gemini 4 ..."
-    text = re.sub(r"\bgemini (\d+)\.0\b", r"gemini \1", text)
+    text = _GEMINI_MAJOR_ZERO_RE.sub(r"gemini \1", text)
     return text
 
 
@@ -236,25 +240,17 @@ def _is_before_cutoff(at_utc: datetime | None, cutoff_utc: datetime) -> bool:
     """Return True only when `at_utc` is given and strictly precedes `cutoff_utc`."""
     if at_utc is None:
         return False
+    if at_utc.tzinfo is timezone.utc:
+        return at_utc < cutoff_utc
     aware = at_utc if at_utc.tzinfo is not None else at_utc.replace(tzinfo=timezone.utc)
     return aware.astimezone(timezone.utc) < cutoff_utc
 
 
-def resolve_model_pricing(
-    model_name: str,
-    *,
-    at_utc: datetime | None = None,
+@lru_cache(maxsize=512)
+def _resolve_pricing_cached(
+    norm: str, before_g4: bool, before_g3: bool
 ) -> ModelPricing | None:
-    """Look up approximate Gemini Paid Tier pricing for `model_name`.
-
-    When `at_utc` is provided, models with scheduled introductory-to-standard
-    transitions (Gemini 4 Argon/Carbon through 2026-11-30 UTC; Gemini 3.6/3.7/3.8
-    Flash through 2026-12-31 UTC) select the rate active at that timestamp.
-    When `at_utc` is `None`, standard post-intro rates are returned.
-
-    Returns `None` for `"Unknown"` or non-Gemini models.
-    """
-    norm = normalize_model_name(model_name)
+    """Cached pricing rule lookup keyed by normalized model string and intro cutoff flags."""
     if not norm or "gemini" not in norm:
         return None
 
@@ -262,7 +258,7 @@ def resolve_model_pricing(
     for element in ("argon", "carbon"):
         prefix = f"gemini 4 {element}"
         if norm == prefix or norm.startswith(prefix + " "):
-            if _is_before_cutoff(at_utc, GEMINI_4_INTRO_END_UTC):
+            if before_g4:
                 return ModelPricing(
                     model_key=f"gemini-4-{element}",
                     display_name=f"Gemini 4 {element.capitalize()}",
@@ -284,7 +280,7 @@ def resolve_model_pricing(
     for minor in ("3.8", "3.7", "3.6"):
         prefix = f"gemini {minor} flash"
         if norm == prefix or norm.startswith(prefix + " "):
-            if _is_before_cutoff(at_utc, GEMINI_3_FLASH_INTRO_END_UTC):
+            if before_g3:
                 return ModelPricing(
                     model_key=f"gemini-{minor}-flash",
                     display_name=f"Gemini {minor} Flash",
@@ -309,46 +305,90 @@ def resolve_model_pricing(
     return None
 
 
-def estimate_step_cost(step: StepRecord, model_name: str) -> StepCost | None:
-    """Estimate USD cost and prompt-cache savings for a `PLANNER_RESPONSE` step.
+def resolve_model_pricing(
+    model_name: str,
+    *,
+    at_utc: datetime | None = None,
+) -> ModelPricing | None:
+    """Look up approximate Gemini Paid Tier pricing for `model_name`.
 
-    Returns `None` if `model_name` does not map to a known Gemini pricing rule.
+    When `at_utc` is provided, models with scheduled introductory-to-standard
+    transitions (Gemini 4 Argon/Carbon through 2026-11-30 UTC; Gemini 3.6/3.7/3.8
+    Flash through 2026-12-31 UTC) select the rate active at that timestamp.
+    When `at_utc` is `None`, standard post-intro rates are returned.
+
+    Returns `None` for `"Unknown"` or non-Gemini models.
     """
+    norm = normalize_model_name(model_name)
+    if not norm or "gemini" not in norm:
+        return None
+    if at_utc is None:
+        return _resolve_pricing_cached(norm, False, False)
+    if at_utc.tzinfo is timezone.utc:
+        utc_dt = at_utc
+    elif at_utc.tzinfo is None:
+        utc_dt = at_utc.replace(tzinfo=timezone.utc)
+    else:
+        utc_dt = at_utc.astimezone(timezone.utc)
+    return _resolve_pricing_cached(
+        norm,
+        utc_dt < GEMINI_4_INTRO_END_UTC,
+        utc_dt < GEMINI_3_FLASH_INTRO_END_UTC,
+    )
+
+
+def _estimate_step_cost_raw(
+    step: StepRecord, model_name: str
+) -> tuple[float, float, float, float] | None:
+    """Internal tuple helper returning `(in_cost, cache_cost, out_cost, cache_savings)` without allocation."""
     pricing = resolve_model_pricing(model_name, at_utc=step.created_at_utc)
     if pricing is None:
         return None
 
     gross_input = step.input_tokens + step.cache_read_tokens
-    use_long = (
-        pricing.long_context_threshold is not None
-        and gross_input > pricing.long_context_threshold
-    )
-
-    in_rate = (
-        pricing.long_input_per_1m
-        if use_long and pricing.long_input_per_1m is not None
-        else pricing.input_per_1m
-    )
-    cache_rate = (
-        pricing.long_cache_read_per_1m
-        if use_long and pricing.long_cache_read_per_1m is not None
-        else pricing.cache_read_per_1m
-    )
-    out_rate = (
-        pricing.long_output_per_1m
-        if use_long and pricing.long_output_per_1m is not None
-        else pricing.output_per_1m
-    )
+    threshold = pricing.long_context_threshold
+    if threshold is not None and gross_input > threshold:
+        in_rate = (
+            pricing.long_input_per_1m
+            if pricing.long_input_per_1m is not None
+            else pricing.input_per_1m
+        )
+        cache_rate = (
+            pricing.long_cache_read_per_1m
+            if pricing.long_cache_read_per_1m is not None
+            else pricing.cache_read_per_1m
+        )
+        out_rate = (
+            pricing.long_output_per_1m
+            if pricing.long_output_per_1m is not None
+            else pricing.output_per_1m
+        )
+    else:
+        in_rate = pricing.input_per_1m
+        cache_rate = pricing.cache_read_per_1m
+        out_rate = pricing.output_per_1m
 
     in_cost = (step.input_tokens / 1_000_000.0) * in_rate
     cache_cost = (step.cache_read_tokens / 1_000_000.0) * cache_rate
     out_cost = (step.output_tokens / 1_000_000.0) * out_rate
-    cache_savings = (step.cache_read_tokens / 1_000_000.0) * max(
-        0.0, in_rate - cache_rate
+    diff = in_rate - cache_rate
+    cache_savings = (step.cache_read_tokens / 1_000_000.0) * (
+        diff if diff > 0.0 else 0.0
     )
+    return (in_cost, cache_cost, out_cost, cache_savings)
+
+
+def estimate_step_cost(step: StepRecord, model_name: str) -> StepCost | None:
+    """Estimate USD cost and prompt-cache savings for a `PLANNER_RESPONSE` step.
+
+    Returns `None` if `model_name` does not map to a known Gemini pricing rule.
+    """
+    raw = _estimate_step_cost_raw(step, model_name)
+    if raw is None:
+        return None
     return StepCost(
-        input_cost_usd=in_cost,
-        cache_cost_usd=cache_cost,
-        output_cost_usd=out_cost,
-        cache_savings_usd=cache_savings,
+        input_cost_usd=raw[0],
+        cache_cost_usd=raw[1],
+        output_cost_usd=raw[2],
+        cache_savings_usd=raw[3],
     )

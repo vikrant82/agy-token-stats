@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import timezone
+import json
 import os
 import unittest
+from unittest import mock
 
 from tests.helpers import (
     IST,
@@ -778,6 +781,303 @@ class ParserAndDiscoveryTests(TempBrainTestCase):
         self.assertEqual(report.by_model["Model A"].total_tokens, 2150)
         self.assertEqual(report.by_model["Model B"].llm_calls, 1)
         self.assertEqual(report.by_model["Model B"].total_tokens, 1200)
+
+    def test_mixed_native_and_estimated_steps_preserve_accumulated_tool_call_and_generic_chars(
+        self,
+    ) -> None:
+        ide_brain = self.tmp_path / "antigravity/brain"
+        session_id = "67676767-6767-6767-6767-676767676767"
+        transcript = (
+            ide_brain / session_id / ".system_generated/logs/transcript.jsonl"
+        )
+        # Step 0 USER_INPUT: 20 chars
+        # Step 1 native PLANNER_RESPONSE: content=10 chars + serialized tool_calls=26 chars -> +36 = 56
+        # Step 2 GENERIC: content=24 chars -> +24 = 80
+        # Step 3 estimated PLANNER_RESPONSE: in_tok = ceil(80/4) = 20, out_tok = ceil(16/4) = 4
+        write_jsonl(
+            transcript,
+            [
+                {
+                    "step_index": 0,
+                    "source": "USER",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": "2026-04-19T05:00:00Z",
+                    "content": "a" * 20,
+                },
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-04-19T05:00:02Z",
+                    "content": "b" * 10,
+                    "tool_calls": [{"name": "fn", "args": "x"}],
+                    "input_tokens": 100,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 50,
+                },
+                {
+                    "step_index": 2,
+                    "source": "SYSTEM",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-04-19T05:00:04Z",
+                    "content": "g" * 24,
+                },
+                {
+                    "step_index": 3,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "CANCELLED",
+                    "created_at": "2026-04-19T05:00:06Z",
+                    "content": "d" * 16,
+                },
+            ],
+        )
+
+        sessions = stats.discover_sessions(
+            [("ide", ide_brain)], history_path=None, local_tz=IST
+        )
+        report = stats.compute_stats_report(sessions, sources_scanned=["ide"])
+        self.assertEqual(report.overall.llm_calls, 2)
+        self.assertEqual(report.overall.estimated_steps, 1)
+        self.assertEqual(report.overall.uncached_input, 120)
+        self.assertEqual(report.overall.output_tokens, 54)
+
+    def test_xdg_transcript_cache_persists_converts_local_tz_and_invalidates_on_append(
+        self,
+    ) -> None:
+        ide_brain = self.tmp_path / "antigravity/brain"
+        xdg_cache = self.tmp_path / "xdg-cache"
+        xdg_no_cache = self.tmp_path / "xdg-no-cache"
+        session_id = "78787878-7878-7878-7878-787878787878"
+        transcript = (
+            ide_brain / session_id / ".system_generated/logs/transcript.jsonl"
+        )
+        # 2026-04-18T20:00:00Z is 2026-04-19 01:30:00 IST (next calendar day in IST vs UTC)
+        write_jsonl(
+            transcript,
+            [
+                {
+                    "step_index": 0,
+                    "source": "USER",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": "2026-04-18T20:00:00Z",
+                    "content": "<USER_REQUEST>Check cache</USER_REQUEST>",
+                },
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-04-18T20:00:05.123456789Z",
+                    "input_tokens": 500,
+                    "cache_read_tokens": 1500,
+                    "output_tokens": 100,
+                },
+            ],
+        )
+
+        env_cached = dict(os.environ)
+        env_cached["XDG_CACHE_HOME"] = str(xdg_cache)
+        env_cached.pop("AGY_TOKEN_STATS_NO_CACHE", None)
+
+        with mock.patch.dict(os.environ, env_cached, clear=True):
+            s_ist = stats.discover_sessions(
+                [("ide", ide_brain)], history_path=None, local_tz=IST
+            )
+            cache_file = xdg_cache / "agy-token-stats/transcripts_v1.pkl"
+            self.assertTrue(cache_file.is_file())
+            rep_ist = stats.compute_stats_report(s_ist, sources_scanned=["ide"])
+            self.assertEqual([d.date_str for d in rep_ist.daily], ["2026-04-19"])
+            self.assertEqual(rep_ist.overall.total_tokens, 2100)
+
+            # Warm cache hit with different `local_tz` converts calendar date accurately
+            s_utc = stats.discover_sessions(
+                [("ide", ide_brain)], history_path=None, local_tz=timezone.utc
+            )
+            rep_utc = stats.compute_stats_report(s_utc, sources_scanned=["ide"])
+            self.assertEqual([d.date_str for d in rep_utc.daily], ["2026-04-18"])
+            self.assertEqual(rep_utc.overall.total_tokens, 2100)
+
+            # Appending a new step changes file size/mtime and invalidates cached entry
+            with transcript.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "step_index": 2,
+                            "source": "MODEL",
+                            "type": "PLANNER_RESPONSE",
+                            "status": "DONE",
+                            "created_at": "2026-04-18T20:01:00Z",
+                            "input_tokens": 200,
+                            "cache_read_tokens": 1800,
+                            "output_tokens": 50,
+                        }
+                    )
+                    + "\n"
+                )
+            s_updated = stats.discover_sessions(
+                [("ide", ide_brain)], history_path=None, local_tz=IST
+            )
+            rep_updated = stats.compute_stats_report(
+                s_updated, sources_scanned=["ide"]
+            )
+            self.assertEqual(rep_updated.overall.llm_calls, 2)
+            self.assertEqual(rep_updated.overall.total_tokens, 4150)
+
+        env_nocache = dict(os.environ)
+        env_nocache["XDG_CACHE_HOME"] = str(xdg_no_cache)
+        env_nocache["AGY_TOKEN_STATS_NO_CACHE"] = "1"
+        with mock.patch.dict(os.environ, env_nocache, clear=True):
+            s_nc = stats.discover_sessions(
+                [("ide", ide_brain)], history_path=None, local_tz=IST
+            )
+            self.assertFalse(
+                (xdg_no_cache / "agy-token-stats/transcripts_v1.pkl").exists()
+            )
+            self.assertEqual(
+                stats.compute_stats_report(s_nc).overall.total_tokens, 4150
+            )
+
+    def test_inplace_subagent_descriptor_update_cache_permissions_and_generic_only_steps(
+        self,
+    ) -> None:
+        ide_brain = self.tmp_path / "antigravity/brain"
+        xdg_cache = self.tmp_path / "xdg-sub-cache"
+        root_id = "89898989-8989-8989-8989-898989898989"
+        child_id = "90909090-9090-9090-9090-909090909090"
+        gen_only_id = "91919191-9191-9191-9191-919191919191"
+
+        write_jsonl(
+            ide_brain / root_id / ".system_generated/logs/transcript.jsonl",
+            [
+                {
+                    "step_index": 0,
+                    "source": "USER",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": "2026-04-19T10:00:00Z",
+                    "content": "<USER_REQUEST>Root work</USER_REQUEST>",
+                },
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-04-19T10:00:05Z",
+                    "input_tokens": 500,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 50,
+                },
+            ],
+        )
+        write_subagent_descriptor(
+            ide_brain / root_id,
+            child_id=child_id,
+            type_name="oracle",
+            role="Initial role",
+            spawn_step_index=1,
+        )
+        write_jsonl(
+            ide_brain / child_id / ".system_generated/logs/transcript.jsonl",
+            [
+                {
+                    "step_index": 0,
+                    "source": "SYSTEM",
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "created_at": "2026-04-19T10:00:06Z",
+                    "content": f"<SYSTEM_MESSAGE>sender={root_id} **Goal**: Check</SYSTEM_MESSAGE>",
+                },
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-04-19T10:00:10Z",
+                    "input_tokens": 300,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 40,
+                },
+            ],
+        )
+        write_jsonl(
+            ide_brain / gen_only_id / ".system_generated/logs/transcript.jsonl",
+            [
+                {
+                    "step_index": 0,
+                    "source": "SYSTEM",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-04-19T10:05:00Z",
+                    "content": "generic output 1",
+                },
+                {
+                    "step_index": 1,
+                    "source": "SYSTEM",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-04-19T10:05:05Z",
+                    "content": "generic output 2",
+                },
+            ],
+        )
+
+        env_cached = dict(os.environ)
+        env_cached["XDG_CACHE_HOME"] = str(xdg_cache)
+        env_cached["AGY_TOKEN_STATS_NO_CACHE"] = "0"
+
+        with mock.patch.dict(os.environ, env_cached, clear=True):
+            s1 = stats.discover_sessions(
+                [("ide", ide_brain)], history_path=None, local_tz=IST
+            )
+            self.assertEqual(s1[child_id].agent_type, "oracle")
+            self.assertGreater(len(s1[gen_only_id].steps), 0)
+
+            cache_file = xdg_cache / "agy-token-stats/transcripts_v1.pkl"
+            if os.name == "posix":
+                self.assertEqual(cache_file.parent.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(cache_file.stat().st_mode & 0o777, 0o600)
+
+            # Overwrite `<child>.json` in-place (changing typeName & role without recreating directory)
+            desc_path = (
+                ide_brain / root_id / ".system_generated/subagents" / f"{child_id}.json"
+            )
+            desc_path.write_text(
+                json.dumps(
+                    {
+                        "conversationId": child_id,
+                        "subagentDescriptor": {
+                            "typeName": "reviewer",
+                            "role": "Updated reviewer role in-place",
+                        },
+                        "spawnStepIndex": 1,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            s2 = stats.discover_sessions(
+                [("ide", ide_brain)], history_path=None, local_tz=IST
+            )
+            self.assertEqual(s2[child_id].agent_type, "reviewer")
+            self.assertIn("Updated reviewer role in-place", s2[child_id].title)
+
+            # Group/world-writable cache file is rejected before unpickling
+            if os.name == "posix":
+                from agy_token_stats import discovery as disc_mod
+
+                disc_mod._MEM_CACHE_PATH = None
+                cache_file.chmod(0o666)
+                cache_file.write_bytes(b"corrupt-or-untrusted")
+                s3 = stats.discover_sessions(
+                    [("ide", ide_brain)], history_path=None, local_tz=IST
+                )
+                self.assertEqual(s3[child_id].agent_type, "reviewer")
+                self.assertEqual(cache_file.stat().st_mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":

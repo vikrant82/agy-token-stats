@@ -235,6 +235,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit structured JSON output instead of the human-readable report",
     )
+
+    live_group = parser.add_argument_group("Live Session Monitor")
+    live_group.add_argument(
+        "--live",
+        action="store_true",
+        help="Launch the interactive live session and turn monitor",
+    )
+    live_group.add_argument(
+        "--sessions",
+        action="store_true",
+        help="Open the interactive session list/switcher directly (implies --live)",
+    )
+    live_group.add_argument(
+        "--interval",
+        type=float,
+        default=2.0,
+        metavar="SEC",
+        help="Auto-refresh interval in seconds for --live (minimum: 0.5; default: 2.0)",
+    )
     return parser
 
 
@@ -311,6 +330,31 @@ def main(
     args = parser.parse_args(argv)
 
     tz = local_tz or (now.tzinfo if now and now.tzinfo else get_default_local_tz())
+    if args.live or args.sessions:
+        if args.quota or args.json:
+            parser.error("--live/--sessions cannot be combined with --quota or --json")
+        if args.interval < 0.5:
+            parser.error("--interval must be at least 0.5 seconds")
+        try:
+            from agy_token_stats.live_monitor import run_live_monitor
+        except ModuleNotFoundError as exc:
+            if exc.name == "rich":
+                print(
+                    "Error: --live requires 'rich'. Install with: pip install 'agy-token-stats[live]'",
+                    file=sys.stderr,
+                )
+                return 2
+            raise
+        brain_sources, _ = resolve_brain_sources(args.source, args.brain_dirs)
+        return run_live_monitor(
+            brain_sources,
+            history_path=args.history_file,
+            local_tz=tz,
+            target_session_id=args.session,
+            refresh_interval=args.interval,
+            initial_view="sessions" if args.sessions else "turns",
+        )
+
     if args.quota:
         incompatible_filters = (
             args.today

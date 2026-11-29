@@ -25,6 +25,59 @@ from agy_token_stats.models import (
     TimeWindow,
     TokenMetrics,
 )
+from agy_token_stats.pricing import _estimate_step_cost_raw
+
+
+def _add_planner_step(
+    acc: TokenMetrics,
+    step: StepRecord,
+    step_cost: tuple[float, float, float, float] | None,
+) -> None:
+    """Add a `PLANNER_RESPONSE` step with precomputed `step_cost` tuple into `acc`."""
+    gross_in = step.input_tokens + step.cache_read_tokens
+    step_ctx = gross_in + step.output_tokens
+    if acc.llm_calls == 0:
+        acc.initial_context = gross_in
+    acc.llm_calls += 1
+    if step.is_estimated:
+        acc.estimated_steps += 1
+    if step.has_thinking:
+        acc.thinking_steps += 1
+    acc.tool_calls += step.tool_calls_count
+    acc.uncached_input += step.input_tokens
+    acc.cache_read += step.cache_read_tokens
+    acc.output_tokens += step.output_tokens
+    acc.thinking_tokens += step.thinking_tokens
+    if step_ctx > acc.peak_context:
+        acc.peak_context = step_ctx
+
+    if step_cost is not None:
+        acc.input_cost_usd += step_cost[0]
+        acc.cache_cost_usd += step_cost[1]
+        acc.output_cost_usd += step_cost[2]
+        acc.cache_savings_usd += step_cost[3]
+        acc.priced_calls += 1
+    else:
+        acc.unpriced_calls += 1
+
+
+def _merge_int_metrics_into(dst: TokenMetrics, src: TokenMetrics) -> None:
+    """Merge integer counters of `src` into `dst` in-place (preserving exact `initial_context`)."""
+    if dst.llm_calls == 0 and src.llm_calls > 0:
+        dst.initial_context = src.initial_context
+    dst.llm_calls += src.llm_calls
+    dst.estimated_steps += src.estimated_steps
+    dst.user_turns += src.user_turns
+    dst.tool_calls += src.tool_calls
+    dst.uncached_input += src.uncached_input
+    dst.cache_read += src.cache_read
+    dst.output_tokens += src.output_tokens
+    dst.thinking_tokens += src.thinking_tokens
+    dst.thinking_steps += src.thinking_steps
+    if src.peak_context > dst.peak_context:
+        dst.peak_context = src.peak_context
+    dst.priced_calls += src.priced_calls
+    dst.unpriced_calls += src.unpriced_calls
 
 
 def _resolve_root_id(cid: str, sessions: Mapping[str, SessionRecord]) -> str:
@@ -50,8 +103,10 @@ def _collect_descendants(
     """Collect `root_id` and all recursive `child_ids` present in `sessions`."""
     collected: set[str] = set()
     queue = [root_id]
-    while queue:
-        curr = queue.pop(0)
+    idx = 0
+    while idx < len(queue):
+        curr = queue[idx]
+        idx += 1
         if curr in collected or curr not in sessions:
             continue
         collected.add(curr)
@@ -114,55 +169,91 @@ def compute_stats_report(
     else:
         allowed_ids = set(sessions.keys())
 
-    # Compute filtered steps per session
-    filtered_steps_by_id: dict[str, list[StepRecord]] = {}
+    # Compute filtered active steps and per-session self metrics in one cost-calc pass
+    active_steps_by_id: dict[
+        str, list[tuple[StepRecord, str, tuple[float, float, float, float] | None]]
+    ] = {}
+    single_model_by_id: dict[str, str | None] = {}
     self_metrics_by_id: dict[str, TokenMetrics] = {}
     first_active_by_id: dict[str, datetime | None] = {}
     last_active_by_id: dict[str, datetime | None] = {}
     active_models_by_id: dict[str, list[str]] = {}
 
-    for cid in sorted(allowed_ids):
+    w_start = active_window.start_local
+    w_end = active_window.end_local
+    has_bounds = w_start is not None or w_end is not None
+    sorted_allowed_ids = sorted(allowed_ids)
+
+    for cid in sorted_allowed_ids:
         rec = sessions[cid]
         if by_session:
             anchor_id = cid if flat else _resolve_root_id(cid, sessions)
             anchor_rec = sessions.get(anchor_id, rec)
             anchor_start = anchor_rec.started_at_local
             if anchor_start is not None and active_window.contains(anchor_start):
-                matching_steps = list(rec.steps)
+                candidate_steps: Sequence[StepRecord] = rec.steps
             else:
-                matching_steps = []
+                candidate_steps = ()
+        elif not has_bounds:
+            candidate_steps = rec.steps
         else:
-            matching_steps = [
-                st for st in rec.steps if active_window.contains(st.created_at_local)
-            ]
-
-        if model_needle is not None:
-            matching_steps = [
+            candidate_steps = [
                 st
-                for st in matching_steps
-                if model_needle in _step_effective_model(st, rec).lower()
+                for st in rec.steps
+                if (w_start is None or st.created_at_local >= w_start)
+                and (w_end is None or st.created_at_local <= w_end)
             ]
 
         metrics = TokenMetrics()
         first_dt: datetime | None = None
         last_dt: datetime | None = None
         step_models: list[str] = []
-        for st in matching_steps:
-            eff_model = _step_effective_model(st, rec)
-            metrics.add_step(st, model=eff_model)
-            if st.step_type in ("PLANNER_RESPONSE", "USER_INPUT"):
-                if first_dt is None or st.created_at_local < first_dt:
-                    first_dt = st.created_at_local
-                if last_dt is None or st.created_at_local > last_dt:
-                    last_dt = st.created_at_local
-                eff_m = (st.model or rec.model or "").strip()
-                if eff_m and eff_m not in step_models:
-                    step_models.append(eff_m)
+        step_models_seen: set[str] = set()
+        single_eff_model: str | None = None
+        multi_eff_models = False
+        active_steps: list[
+            tuple[StepRecord, str, tuple[float, float, float, float] | None]
+        ] = []
+        rec_model = rec.model or ""
+
+        for st in candidate_steps:
+            stype = st.step_type
+            if stype != "PLANNER_RESPONSE" and stype != "USER_INPUT":
+                continue
+
+            eff_m = (st.model or rec_model).strip()
+            eff_model = eff_m or "Unknown"
+            if model_needle is not None and model_needle not in eff_model.lower():
+                continue
+
+            if not multi_eff_models:
+                if single_eff_model is None:
+                    single_eff_model = eff_model
+                elif single_eff_model != eff_model:
+                    multi_eff_models = True
+
+            dt_loc = st.created_at_local
+            if first_dt is None or dt_loc < first_dt:
+                first_dt = dt_loc
+            if last_dt is None or dt_loc > last_dt:
+                last_dt = dt_loc
+            if eff_m and eff_m not in step_models_seen:
+                step_models_seen.add(eff_m)
+                step_models.append(eff_m)
+
+            if stype == "USER_INPUT":
+                metrics.user_turns += 1
+                active_steps.append((st, eff_model, None))
+            else:
+                step_cost = _estimate_step_cost_raw(st, eff_model)
+                _add_planner_step(metrics, st, step_cost)
+                active_steps.append((st, eff_model, step_cost))
 
         if metrics.has_activity and not step_models and rec.model:
             step_models = list(rec.models_used) if rec.models_used else [rec.model]
 
-        filtered_steps_by_id[cid] = matching_steps
+        active_steps_by_id[cid] = active_steps
+        single_model_by_id[cid] = None if multi_eff_models else single_eff_model
         self_metrics_by_id[cid] = metrics
         first_active_by_id[cid] = first_dt
         last_active_by_id[cid] = last_dt
@@ -183,7 +274,7 @@ def compute_stats_report(
 
     active_subagent_ids: set[str] = set()
 
-    for cid in sorted(allowed_ids):
+    for cid in sorted_allowed_ids:
         rec = sessions[cid]
         s_metrics = self_metrics_by_id[cid]
         if not s_metrics.has_activity:
@@ -203,38 +294,110 @@ def compute_stats_report(
         by_role[role_key] = by_role.get(role_key, TokenMetrics()).merge(s_metrics)
         by_role_sessions[role_key] = by_role_sessions.get(role_key, 0) + 1
 
-        session_model_accs: dict[str, TokenMetrics] = {}
         root_for_day = cid if flat else _resolve_root_id(cid, sessions)
-        for st in filtered_steps_by_id[cid]:
-            if st.step_type not in ("PLANNER_RESPONSE", "USER_INPUT"):
-                continue
+        root_counts_for_day = (
+            is_subagent
+            and not flat
+            and root_for_day != cid
+            and root_for_day in allowed_ids
+            and sessions[root_for_day].parent_id is None
+            and sessions[root_for_day].agent_type == "root"
+        )
 
-            m_key = _step_effective_model(st, rec)
-            session_model_accs.setdefault(m_key, TokenMetrics()).add_step(
-                st, model=m_key
+        single_m = single_model_by_id[cid]
+        if single_m is not None:
+            by_model[single_m] = by_model.get(single_m, TokenMetrics()).merge(
+                s_metrics
             )
+            by_model_sessions[single_m] = by_model_sessions.get(single_m, 0) + 1
+            session_model_accs = None
+        else:
+            session_model_accs = {}
 
-            day_key = st.created_at_local.strftime("%Y-%m-%d")
-            d_acc = daily_metrics.setdefault(day_key, TokenMetrics())
-            d_acc.add_step(st, model=m_key)
+        first_dt = first_active_by_id[cid]
+        last_dt = last_active_by_id[cid]
+        single_day_key = (
+            first_dt.date().isoformat()
+            if (
+                first_dt is not None
+                and last_dt is not None
+                and first_dt.date() == last_dt.date()
+            )
+            else None
+        )
+
+        if single_day_key is not None and session_model_accs is None:
+            d_acc = daily_metrics.get(single_day_key)
+            if d_acc is None:
+                d_acc = TokenMetrics()
+                daily_metrics[single_day_key] = d_acc
+            _merge_int_metrics_into(d_acc, s_metrics)
+            d_in = d_acc.input_cost_usd
+            d_cache = d_acc.cache_cost_usd
+            d_out = d_acc.output_cost_usd
+            d_sav = d_acc.cache_savings_usd
+            for _, _, step_cost in active_steps_by_id[cid]:
+                if step_cost is not None:
+                    d_in += step_cost[0]
+                    d_cache += step_cost[1]
+                    d_out += step_cost[2]
+                    d_sav += step_cost[3]
+            d_acc.input_cost_usd = d_in
+            d_acc.cache_cost_usd = d_cache
+            d_acc.output_cost_usd = d_out
+            d_acc.cache_savings_usd = d_sav
             if is_subagent and not flat:
-                daily_subagents.setdefault(day_key, set()).add(cid)
-                if (
-                    root_for_day != cid
-                    and root_for_day in allowed_ids
-                    and sessions[root_for_day].parent_id is None
-                    and sessions[root_for_day].agent_type == "root"
-                ):
-                    daily_roots.setdefault(day_key, set()).add(root_for_day)
+                daily_subagents.setdefault(single_day_key, set()).add(cid)
+                if root_counts_for_day:
+                    daily_roots.setdefault(single_day_key, set()).add(root_for_day)
             elif is_subagent and flat:
-                daily_subagents.setdefault(day_key, set()).add(cid)
+                daily_subagents.setdefault(single_day_key, set()).add(cid)
             else:
-                daily_roots.setdefault(day_key, set()).add(cid)
+                daily_roots.setdefault(single_day_key, set()).add(cid)
+        else:
+            for st, m_key, step_cost in active_steps_by_id[cid]:
+                if session_model_accs is not None:
+                    m_acc = session_model_accs.get(m_key)
+                    if m_acc is None:
+                        m_acc = TokenMetrics()
+                        session_model_accs[m_key] = m_acc
+                    if st.step_type == "USER_INPUT":
+                        m_acc.user_turns += 1
+                    else:
+                        _add_planner_step(m_acc, st, step_cost)
 
-        for m_key, m_acc in session_model_accs.items():
-            if m_acc.has_activity:
-                by_model[m_key] = by_model.get(m_key, TokenMetrics()).merge(m_acc)
-                by_model_sessions[m_key] = by_model_sessions.get(m_key, 0) + 1
+                day_key = (
+                    single_day_key
+                    if single_day_key is not None
+                    else st.created_at_local.date().isoformat()
+                )
+                d_acc = daily_metrics.get(day_key)
+                if d_acc is None:
+                    d_acc = TokenMetrics()
+                    daily_metrics[day_key] = d_acc
+                if st.step_type == "USER_INPUT":
+                    d_acc.user_turns += 1
+                else:
+                    _add_planner_step(d_acc, st, step_cost)
+
+                if is_subagent and not flat:
+                    daily_subagents.setdefault(day_key, set()).add(cid)
+                    if root_counts_for_day:
+                        daily_roots.setdefault(day_key, set()).add(root_for_day)
+                elif is_subagent and flat:
+                    daily_subagents.setdefault(day_key, set()).add(cid)
+                else:
+                    daily_roots.setdefault(day_key, set()).add(cid)
+
+            if session_model_accs is not None:
+                for m_key, m_acc in session_model_accs.items():
+                    if m_acc.has_activity:
+                        by_model[m_key] = by_model.get(m_key, TokenMetrics()).merge(
+                            m_acc
+                        )
+                        by_model_sessions[m_key] = (
+                            by_model_sessions.get(m_key, 0) + 1
+                        )
 
     # Build SessionSummary objects (flat vs tree)
     if flat:

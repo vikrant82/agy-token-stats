@@ -61,7 +61,7 @@ from agy_token_stats.time_window import (
     resolve_time_window,
 )
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 __all__ = [
     "__version__",

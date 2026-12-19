@@ -70,8 +70,19 @@ class StepCost:
         return self.input_cost_usd + self.cache_cost_usd + self.output_cost_usd
 
 
+_GEMINI_HELIUM_PRICING = ModelPricing(
+    model_key="gemini-helium",
+    display_name="Gemini Helium",
+    input_per_1m=1.50,
+    cache_read_per_1m=0.075,
+    output_per_1m=7.50,
+    note="standard paid tier; Flex/Batch $0.75/$3.75, Priority $2.70/$13.50",
+)
+
 # Static pricing rules for models without date-based introductory pricing transitions.
 _STATIC_PRICING: tuple[tuple[str, ModelPricing], ...] = (
+    ("gemini helium", _GEMINI_HELIUM_PRICING),
+    ("gemini 4 helium", _GEMINI_HELIUM_PRICING),
     (
         "gemini 4 hydrogen",
         ModelPricing(

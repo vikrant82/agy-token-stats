@@ -199,6 +199,8 @@ def _model_color(model_name: str) -> tuple[str, ...]:
         return (_CYAN,)
     if "hydrogen" in low:
         return (_GREEN,)
+    if "helium" in low:
+        return (_BRIGHT_CYAN,)
     if "flash" in low:
         return (_BRIGHT_GREEN,)
     if "pro" in low:

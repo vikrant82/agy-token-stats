@@ -154,7 +154,7 @@ agy-token-stats --quota --quota-limit 250 --json
 
 ### Approximate Gemini Pricing & Thinking Estimation
 
-- **Pricing:** Maps Gemini models (Gemini 4 Hydrogen/Neon/Argon/Carbon, Gemini 3.x, Gemini 2.x) to [Google AI Studio Paid Tier rates](https://aistudio.google.com/docs/choosing-a-model) (`USD / 1M tokens`), including `>200k` long-context tiers and prompt-cache read rates. Non-Gemini / `Unknown` calls are excluded from cost totals (`—`, partial aggregates marked `*`).
+- **Pricing:** Maps Gemini models (Gemini Helium, Gemini 4 Hydrogen/Neon/Argon/Carbon, Gemini 3.x, Gemini 2.x) to [Google AI Studio Paid Tier rates](https://aistudio.google.com/docs/choosing-a-model) (`USD / 1M tokens`), including `>200k` long-context tiers and prompt-cache read rates. Non-Gemini / `Unknown` calls are excluded from cost totals (`—`, partial aggregates marked `*`).
 - **Thinking split:** When `PLANNER_RESPONSE` includes non-empty `thinking` and `output_tokens > 0`, `thinking_tokens` is apportioned from untruncated `thinking_len / (thinking_len + content_len + tool_calls_len)` (expanding `<truncated N bytes>` markers). Legacy steps omitting token counts fall back to `ceil(chars / 4)` (`is_estimated = True`).
 - **Model & tree attribution:** `<USER_SETTINGS_CHANGE>` switches are tracked chronologically; subagents inherit the parent's active model at `spawnStepIndex` (or explicit `invoke_subagent` `Model` override) and link via `.system_generated/subagents/<child>.json` or step-0 `sender=<parent-uuid>` fallback. Default tree mode rolls descendants into root `tree_metrics` (`--show-subagents` expands children; `--flat` lists each UUID independently).
 

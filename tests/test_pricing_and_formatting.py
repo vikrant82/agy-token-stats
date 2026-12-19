@@ -33,6 +33,21 @@ class PricingAndFormattingTests(TempBrainTestCase):
         dec_ts = datetime(2026, 12, 5, 12, 0, 0, tzinfo=timezone.utc)
         jan27_ts = datetime(2027, 1, 5, 12, 0, 0, tzinfo=timezone.utc)
 
+        # Gemini Helium (official ID and Gemini 4 alias; static pricing)
+        for name in (
+            "Gemini Helium (High)",
+            "gemini-helium-high",
+            "gemini-helium",
+            "models/gemini-helium-preview",
+            "Gemini 4 Helium (XHigh)",
+            "gemini-4-helium",
+        ):
+            he = stats.resolve_model_pricing(name, at_utc=dec_ts)
+            assert he is not None
+            self.assertEqual(he.model_key, "gemini-helium")
+            self.assertEqual(he.display_name, "Gemini Helium")
+            self.assertEqual((he.input_per_1m, he.cache_read_per_1m, he.output_per_1m), (1.50, 0.075, 7.50))
+
         # Gemini 4 Hydrogen & Neon
         h = stats.resolve_model_pricing("Gemini 4 Hydrogen (High)", at_utc=nov_ts)
         self.assertIsNotNone(h)
